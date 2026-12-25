@@ -1,0 +1,116 @@
+
+name: Build Stage 23 Native APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract source
+        run: |
+          mkdir project
+          unzip -q V2RayAuto_v2_stage23_native_source.zip -d project
+          ls -la project
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install SDK
+        run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r28c
+          add-to-path: true
+
+      - name: Download libXray
+        uses: actions/checkout@v4
+        with:
+          repository: XTLS/libXray
+          path: libxray-source
+
+      - name: Compile libXray
+        working-directory: libxray-source
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          python3 build/main.py android
+
+      - name: Install native library
+        run: |
+          AAR=$(find "$PWD/libxray-source" -iname 'libxray.aar' -print -quit)
+          test -n "$AAR"
+          SHA=$(sha256sum "$AAR" | cut -d ' ' -f1)
+          cd project
+          bash tools/install-libxray.sh "$AAR" "$SHA"
+
+      - name: Compile APK
+        working-directory: project
+        run: |
+          bash gradlew --no-daemon \
+            -PnativeXray=true \
+            :app:testDebugUnitTest \
+            :app:assembleRelease
+
+      - name: Sign APK
+        run: |
+          keytool -genkeypair \
+            -keystore /tmp/build.jks \
+            -storepass android \
+            -keypass android \
+            -alias buildkey \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=V2RayAuto"
+
+          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+
+          "$TOOLS/zipalign" -P 16 -f 4 \
+            project/app/build/outputs/apk/release/app-release-unsigned.apk \
+            /tmp/aligned.apk
+
+          "$TOOLS/apksigner" sign \
+            --ks /tmp/build.jks \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out V2RayAuto-stage23-native.apk \
+            /tmp/aligned.apk
+
+          "$TOOLS/apksigner" verify \
+            V2RayAuto-stage23-native.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: V2RayAuto-stage23-native
+          path: V2RayAuto-stage23-native.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libXray
+          path: project/app/libs/libXray.aar
+
+      - name: Check APK size
+        run: |
+          ls -lh V2RayAuto-stage23-native.apk
+          test "$(stat -c%s V2RayAuto-stage23-native.apk)" -le 25000000
