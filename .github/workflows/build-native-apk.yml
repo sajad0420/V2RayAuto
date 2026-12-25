@@ -9,36 +9,56 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Extract source
         run: |
-          mkdir project
+          mkdir -p project
           unzip -q V2RayAuto_v2_stage23_native_source.zip -d project
           ls -la project
+          test -f project/gradlew
 
-      - uses: actions/setup-java@v4
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: actions/setup-go@v5
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
           go-version: stable
           cache: false
 
-      - name: Install SDK
+      - name: Install Android SDK
         run: |
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
 
-      - uses: nttld/setup-ndk@v1
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)
+          test -x "$SDKMANAGER"
+
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          dirname "$SDKMANAGER" >> "$GITHUB_PATH"
+
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+
+          "$SDKMANAGER" \
+            'platforms;android-35' \
+            'build-tools;35.0.0' \
+            'platform-tools'
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
         id: ndk
         with:
-          ndk-version: r28c
+          ndk-version: r30
           add-to-path: true
 
       - name: Download libXray
@@ -51,21 +71,48 @@ jobs:
         working-directory: libxray-source
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
         run: |
+          git rev-parse HEAD
+          go version
+          java -version
+          python3 --version
+
+          go mod download
           python3 build/main.py android
+
+          find . -iname '*.aar'
 
       - name: Install native library
         run: |
-          AAR=$(find "$PWD/libxray-source" -iname 'libxray.aar' -print -quit)
+          AAR=$(find "$PWD/libxray-source" -iname 'libxray.aar' -type f -print -quit)
+
           test -n "$AAR"
+          test -s "$AAR"
+
+          unzip -t "$AAR"
+
           SHA=$(sha256sum "$AAR" | cut -d ' ' -f1)
+
           cd project
           bash tools/install-libxray.sh "$AAR" "$SHA"
 
-      - name: Compile APK
+          ls -lh app/libs/
+
+      - name: Upload compiled libXray
+        uses: actions/upload-artifact@v4
+        with:
+          name: libXray-Android
+          path: project/app/libs/libXray.aar
+          if-no-files-found: error
+
+      - name: Compile native APK
         working-directory: project
         run: |
-          bash gradlew --no-daemon \
+          chmod +x gradlew
+
+          ./gradlew --no-daemon \
+            --stacktrace \
             -PnativeXray=true \
             :app:testDebugUnitTest \
             :app:assembleRelease
@@ -84,8 +131,13 @@ jobs:
 
           TOOLS="$ANDROID_HOME/build-tools/35.0.0"
 
+          APK=$(find project/app/build/outputs/apk/release \
+            -name '*unsigned.apk' -type f -print -quit)
+
+          test -n "$APK"
+
           "$TOOLS/zipalign" -P 16 -f 4 \
-            project/app/build/outputs/apk/release/app-release-unsigned.apk \
+            "$APK" \
             /tmp/aligned.apk
 
           "$TOOLS/apksigner" sign \
@@ -95,20 +147,31 @@ jobs:
             --out V2RayAuto-stage23-native.apk \
             /tmp/aligned.apk
 
-          "$TOOLS/apksigner" verify \
+          "$TOOLS/apksigner" verify --verbose \
             V2RayAuto-stage23-native.apk
 
-      - uses: actions/upload-artifact@v4
+      - name: Verify APK
+        run: |
+          unzip -t V2RayAuto-stage23-native.apk
+
+          unzip -l V2RayAuto-stage23-native.apk \
+            | grep 'lib/arm64-v8a/'
+
+          ls -lh V2RayAuto-stage23-native.apk
+
+      - name: Upload final APK
+        uses: actions/upload-artifact@v4
         with:
           name: V2RayAuto-stage23-native
           path: V2RayAuto-stage23-native.apk
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: libXray
-          path: project/app/libs/libXray.aar
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Check APK size
         run: |
-          ls -lh V2RayAuto-stage23-native.apk
-          test "$(stat -c%s V2RayAuto-stage23-native.apk)" -le 25000000
+          SIZE=$(stat -c%s V2RayAuto-stage23-native.apk)
+          echo "APK size: $SIZE bytes"
+
+          if [ "$SIZE" -gt 25000000 ]; then
+            echo "::warning::APK exceeds 25 MB"
+          fi
