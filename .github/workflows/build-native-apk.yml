@@ -1,16 +1,17 @@
 
-name: Build Stage 23 Native APK
+name: Build Stage 23 Native APK - Incremental
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -20,8 +21,8 @@ jobs:
         run: |
           mkdir -p project
           unzip -q V2RayAuto_v2_stage23_native_source.zip -d project
-          ls -la project
           test -f project/gradlew
+          chmod +x project/gradlew
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -29,82 +30,69 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
         with:
-          go-version: stable
-          cache: false
+          cache-read-only: false
 
-      - name: Install Android SDK
+      - name: Configure Android SDK
         run: |
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
 
-          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)
-          test -x "$SDKMANAGER"
-
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
+            -name sdkmanager -type f | sort -V | tail -n 1)
+
+          test -x "$SDKMANAGER"
+
           dirname "$SDKMANAGER" >> "$GITHUB_PATH"
 
-          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          if [ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ] || \
+             [ ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]; then
 
-          "$SDKMANAGER" \
-            'platforms;android-35' \
-            'build-tools;35.0.0' \
-            'platform-tools'
+            yes | "$SDKMANAGER" --licenses > /dev/null || true
 
-      - name: Setup Android NDK
-        uses: nttld/setup-ndk@v1
-        id: ndk
+            "$SDKMANAGER" \
+              'platforms;android-35' \
+              'build-tools;35.0.0' \
+              'platform-tools'
+          fi
+
+      - name: Restore libXray cache
+        id: xray-cache
+        uses: actions/cache@v4
         with:
-          ndk-version: r30
-          add-to-path: true
+          path: project/app/libs/libXray.aar
+          key: libxray-stage23-artifact-17846292758
 
-      - name: Download libXray
-        uses: actions/checkout@v4
-        with:
-          repository: XTLS/libXray
-          path: libxray-source
-
-      - name: Compile libXray
-        working-directory: libxray-source
-        env:
-          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
-        run: |
-          git rev-parse HEAD
-          go version
-          java -version
-          python3 --version
-
-          go mod download
-          python3 build/main.py android
-
-          find . -iname '*.aar'
-
-      - name: Install native library
-        run: |
-          AAR=$(find "$PWD/libxray-source" -iname 'libxray.aar' -type f -print -quit)
-
-          test -n "$AAR"
-          test -s "$AAR"
-
-          unzip -t "$AAR"
-
-          SHA=$(sha256sum "$AAR" | cut -d ' ' -f1)
-
-          cd project
-          bash tools/install-libxray.sh "$AAR" "$SHA"
-
-          ls -lh app/libs/
-
-      - name: Upload compiled libXray
-        uses: actions/upload-artifact@v4
+      - name: Download previously compiled libXray
+        if: steps.xray-cache.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
         with:
           name: libXray-Android
+          run-id: 51780759363
+          github-token: ${{ github.token }}
+          path: project/app/libs
+
+      - name: Verify native library
+        run: |
+          test -s project/app/libs/libXray.aar
+
+          unzip -tq project/app/libs/libXray.aar
+
+          ls -lh project/app/libs/libXray.aar
+
+          sha256sum project/app/libs/libXray.aar
+
+      - name: Save native library checkpoint
+        if: steps.xray-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
           path: project/app/libs/libXray.aar
-          if-no-files-found: error
+          key: libxray-stage23-artifact-17846292758
 
       - name: Fix Kotlin Compose source
         run: |
@@ -117,30 +105,57 @@ jobs:
           old = "val visible=remember(pool,serverQuery,verifiedOnly){pool.top.filter{r->"
           new = "val visible=pool.top.filter{r->"
 
-          assert s.count(old) == 1
-          s = s.replace(old, new, 1)
+          if old in s:
+              assert s.count(old) == 1
+              s = s.replace(old, new, 1)
 
-          old_end = '                        }}\n                        if(visible.isEmpty())'
-          new_end = '                        }\n                        if(visible.isEmpty())'
+              old_end = '                        }}\n                        if(visible.isEmpty())'
+              new_end = '                        }\n                        if(visible.isEmpty())'
 
-          assert s.count(old_end) == 1
-          s = s.replace(old_end, new_end, 1)
+              assert s.count(old_end) == 1
+              s = s.replace(old_end, new_end, 1)
 
-          p.write_text(s)
-          print("Kotlin Compose source corrected successfully")
+              p.write_text(s)
+              print("Kotlin Compose source corrected")
+          elif new in s:
+              print("Kotlin Compose source already corrected")
+          else:
+              raise RuntimeError("Unexpected source version")
           PY
-
 
       - name: Compile native APK
         working-directory: project
         run: |
-          chmod +x gradlew
-
-          ./gradlew --no-daemon \
+          ./gradlew \
+            --no-daemon \
+            --build-cache \
+            --parallel \
             --stacktrace \
             -PnativeXray=true \
-            :app:testDebugUnitTest \
             :app:assembleRelease
+
+      - name: Run unit tests
+        id: unit-tests
+        continue-on-error: true
+        working-directory: project
+        run: |
+          ./gradlew \
+            --no-daemon \
+            --build-cache \
+            --parallel \
+            --stacktrace \
+            -PnativeXray=true \
+            :app:testDebugUnitTest
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Unit-Test-Reports
+          path: |
+            project/app/build/reports/tests/
+            project/app/build/test-results/
+          if-no-files-found: ignore
 
       - name: Sign APK
         run: |
@@ -175,16 +190,20 @@ jobs:
           "$TOOLS/apksigner" verify --verbose \
             V2RayAuto-stage23-native.apk
 
-      - name: Verify APK
+      - name: Verify APK contents
         run: |
-          unzip -t V2RayAuto-stage23-native.apk
+          unzip -tq V2RayAuto-stage23-native.apk
 
-          unzip -l V2RayAuto-stage23-native.apk \
-            | grep 'lib/arm64-v8a/'
+          unzip -Z1 V2RayAuto-stage23-native.apk > apk-contents.txt
+
+          grep '^lib/arm64-v8a/' apk-contents.txt
+
+          grep '^lib/arm64-v8a/libgojni.so$' apk-contents.txt
 
           ls -lh V2RayAuto-stage23-native.apk
 
-      - name: Upload final APK
+      - name: Upload verified APK
+        if: steps.unit-tests.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: V2RayAuto-stage23-native
@@ -192,11 +211,27 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Upload diagnostic APK
+        if: steps.unit-tests.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: V2RayAuto-UNTESTED-DIAGNOSTIC
+          path: V2RayAuto-stage23-native.apk
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Check APK size
         run: |
           SIZE=$(stat -c%s V2RayAuto-stage23-native.apk)
+
           echo "APK size: $SIZE bytes"
 
           if [ "$SIZE" -gt 25000000 ]; then
             echo "::warning::APK exceeds 25 MB"
           fi
+
+      - name: Final test status
+        if: steps.unit-tests.outcome == 'failure'
+        run: |
+          echo "::error::Unit tests failed. APK is diagnostic only."
+          exit 1
