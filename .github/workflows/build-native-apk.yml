@@ -106,6 +106,31 @@ jobs:
           path: project/app/libs/libXray.aar
           if-no-files-found: error
 
+      - name: Fix Kotlin Compose source
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("project/app/src/main/java/com/v2rayauto/vpn/MainActivity.kt")
+          s = p.read_text()
+
+          old = "val visible=remember(pool,serverQuery,verifiedOnly){pool.top.filter{r->"
+          new = "val visible=pool.top.filter{r->"
+
+          assert s.count(old) == 1
+          s = s.replace(old, new, 1)
+
+          old_end = '                        }}\n                        if(visible.isEmpty())'
+          new_end = '                        }\n                        if(visible.isEmpty())'
+
+          assert s.count(old_end) == 1
+          s = s.replace(old_end, new_end, 1)
+
+          p.write_text(s)
+          print("Kotlin Compose source corrected successfully")
+          PY
+
+
       - name: Compile native APK
         working-directory: project
         run: |
